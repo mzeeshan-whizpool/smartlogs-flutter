@@ -54,3 +54,10 @@
 ## 1.0.6
 - Fix UI blocking while creating zip file. 
 - Fix keyboard hiding
+
+## 1.0.8
+- Fix the entry after an exception or a stack trace being written on the same line.
+- Fix logs written after midnight going to the file of the previous day.
+- Fix the head text of a new log file overwriting the first entry.
+- Entries are written one after another, in the order they were logged, and carry the time of the call.
+- The zip and getLogFileAsText wait for entries that are still being written.
