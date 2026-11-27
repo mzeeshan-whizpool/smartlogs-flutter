@@ -17,6 +17,25 @@ class Slog {
   static late int _daysToDeleteLog;
   static Directory? _logDirectory;
 
+  /// Writes run one after another, so the head text of a new file can never
+  /// overlap a log entry and entries keep the order they were logged in.
+  static Future<void> _pendingWrite = Future<void>.value();
+
+  /// The clock that names the log file and stamps each entry.
+  @visibleForTesting
+  static DateTime Function() clock = DateTime.now;
+
+  /// Forgets the initialized instance so a test can initialize Slog again.
+  @visibleForTesting
+  static void resetForTesting() {
+    _instance = null;
+    _logDirectory = null;
+    _logFileName = null;
+    _zipPassword = null;
+    _pendingWrite = Future<void>.value();
+    clock = DateTime.now;
+  }
+
   /// Making Constructor private so it can't be instantiate from outside of this file
   Slog._();
 
@@ -32,7 +51,7 @@ class Slog {
 
   ///to get current day log file as String
   Future<String> get getLogFileAsText async {
-    final file = await _getLogFile();
+    final file = await _runExclusive(_getLogFile);
     return file?.readAsStringSync() ?? "";
   }
 
@@ -69,7 +88,7 @@ class Slog {
       _jsonFileName = jsonFileName;
       _zipFolderName = zipFolderName;
       _logDirectory = await _getDirectory();
-      _logFileName = _getLogFileName();
+      _logFileName = _getLogFileName(clock());
 
       /// Checking for zip file if exist delete it.
       /// Uses async delete with recursive: true and a try/catch to guard
@@ -94,14 +113,8 @@ class Slog {
       /// initializing instance
       _instance = Slog._();
       if (_logDirectory != null) {
-        bool fileExist =
-        File('${_logDirectory!.path}/$_logFileName').existsSync();
-        if (!_logDirectory!.existsSync()) {
-          _logDirectory!.createSync();
-        }
-        if (!fileExist) {
-          await _oneTimeWriteInLog();
-        }
+        /// Creates today's log file with its head text when it is missing.
+        await _runExclusive(_getLogFile);
       }
       _deleteLogFile();
     }
@@ -118,48 +131,44 @@ class Slog {
     return Directory('${directory.path}/$_logFolderName');
   }
 
-  /// Methdos to get log file name. It will return file name as current formatedDate.log
-  static String _getLogFileName() {
-    ///get current date with proper format
-    var now = DateTime.now();
-    var formatter = DateFormat(_dateformat);
-    String formattedDate = formatter.format(now);
-
-    if (kDebugMode) {
-      print(formattedDate);
-    }
-
-    return "$formattedDate.log";
+  /// Runs [action] after every write that was requested before it.
+  static Future<T> _runExclusive<T>(Future<T> Function() action) {
+    final Future<T> result = _pendingWrite.then((_) => action());
+    _pendingWrite = result.then<void>((_) {}, onError: (_) {});
+    return result;
   }
 
-  /// When ever file get's created this method should need to be call to add head Text,
-  static Future<void> _oneTimeWriteInLog() async {
-    File? file = await _getLogFile(true);
-    final headText = await _getHeadTextOfLogFile();
+  /// The log file name of [day]: its formatted date followed by .log
+  static String _getLogFileName(DateTime day) {
+    return "${DateFormat(_dateformat).format(day)}.log";
+  }
 
+  /// Writes the head text into a log [file] that was just created. The write
+  /// is awaited, so no log entry can land in the file before its head text.
+  static Future<void> _writeHeadText(File file) async {
     try {
-      file?.writeAsString(headText);
+      await file.writeAsString(await _getHeadTextOfLogFile());
     } catch (exception) {
-      if (exception.toString().contains("No space left on device")) {
-        if (kDebugMode) {
-          print("Error log can't be save due to insuffient storage");
-        }
+      /// Non-fatal: the file stays usable for log entries without a head text.
+      if (kDebugMode) {
+        print("smart_logs: head text of the log file was not written ($exception)");
       }
     }
   }
 
-  /// Method to get Log file first it will check for directory then for file after that it will return a log file.
-  static Future<File?> _getLogFile([bool callFromOneTimeMethod = false]) async {
+  /// Method to get the log file of [day] (today when omitted). It creates the
+  /// directory and the file when they are missing, so a log that is written
+  /// after midnight goes to the file of its own day.
+  static Future<File?> _getLogFile([DateTime? day]) async {
     try {
       if (!await _logDirectory!.exists()) {
         await _logDirectory!.create(recursive: true);
       }
+      _logFileName = _getLogFileName(day ?? clock());
       File filePath = File("${_logDirectory?.path}/$_logFileName");
       if (!await filePath.exists()) {
         await filePath.create();
-        if (!callFromOneTimeMethod) {
-          await _oneTimeWriteInLog();
-        }
+        await _writeHeadText(filePath);
       }
       return filePath;
     } catch (exception) {}
@@ -204,27 +213,31 @@ class Slog {
           'Writing message: $text, Exception: $exception StackTrace: $stackTrace');
     }
     if (!shouldSave) return;
-    final file = await _getLogFile();
-    // final contents = file.readAsStringSync();
 
-    /// formating data for adding before log
-    var now = DateTime.now();
+    /// formating data for adding before log. The time is the moment of the
+    /// call, not the moment the entry reaches the file.
+    final now = clock();
     var formatter = DateFormat(_completeDateformat);
     String formattedDate = formatter.format(now);
 
+    /// Every entry ends with a line break, so the next entry starts on its
+    /// own line even after an exception or a stack trace.
     String newMessage =
-        "$formattedDate: $tag : $text${exception == null && stackTrace == null ? "\n" : ""}${exception != null ? "\n\t\tException -> $exception" : ""}${stackTrace != null ? "\n\t\tStackTrace -> $stackTrace" : ""}";
+        "$formattedDate: $tag : $text${exception != null ? "\n\t\tException -> $exception" : ""}${stackTrace != null ? "\n\t\tStackTrace -> $stackTrace" : ""}\n";
 
     /// Writing the log into log file
-    try {
-      file?.writeAsStringSync(newMessage, mode: FileMode.append);
-    } catch (exception) {
-      if (exception.toString().contains("No space left on device")) {
-        if (kDebugMode) {
-          print("Error: Can't be logged due to insuffient storage");
+    await _runExclusive(() async {
+      final file = await _getLogFile(now);
+      try {
+        file?.writeAsStringSync(newMessage, mode: FileMode.append);
+      } catch (exception) {
+        if (exception.toString().contains("No space left on device")) {
+          if (kDebugMode) {
+            print("Error: Can't be logged due to insuffient storage");
+          }
         }
       }
-    }
+    });
   }
 
   /// Method to return Head of Log file which contains information about Device and App
@@ -292,6 +305,9 @@ class Slog {
 
   /// Method to convert log file into zip. base on user need whether they want a protected zip or not
   Future<String?> getLogAsZip(List<String>? extraAttachmentsPaths) async {
+    /// Entries that were logged just before must be in the zip.
+    await _pendingWrite;
+
     final params = {
       'logDirectoryPath': _logDirectory!.path,
       'zipFolderName': _zipFolderName,
